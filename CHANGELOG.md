@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.1.0] — Unreleased candidate
+
+Aligns the reviewed provider adapters and bounded Gemini conversation contracts with Node 2.1.0.
+
 ## [2.0.8] — 2026-11-13 (unreleased candidate)
 
 - Declare Node.js typings explicitly so the package builds in an isolated workspace without ancestor-provided @types/node.
