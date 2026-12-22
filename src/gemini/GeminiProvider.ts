@@ -343,6 +343,37 @@ function extract_gemini_text(
   return undefined;
 }
 
+type ToolRejection = "function_name" | "function_arguments" | "function_undeclared";
+class InvalidFunction extends Error {
+  constructor(readonly reason: ToolRejection) { super("E_XAI_TOOL_CALL_INVALID"); }
+}
+
+// Never attach the body, model output or arguments to an exception. This is
+// unverified provider evidence for the original bounded request only.
+type Rejection = Readonly<{ reason: ToolRejection; metering?: {
+  raw: Record<string, unknown>; normalized: NonNullable<ReturnType<typeof extract_usage>>;
+} }>;
+// Keep only a complete, bounded text-usage envelope. Never strip unknown
+// categories and then treat the remainder as the provider's full usage.
+function boundedUsageFields(raw: Record<string, unknown>): boolean {
+  if (Buffer.byteLength(JSON.stringify(raw)) > 4096) return false;
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  return Object.entries(raw).every(([key, value]) => {
+    if (["promptTokenCount", "candidatesTokenCount", "totalTokenCount", "cachedContentTokenCount",
+      "thoughtsTokenCount", "toolUsePromptTokenCount"].includes(key)) return count(value);
+    if (key === "serviceTier") return value === "standard" || value === "unspecified";
+    return ["promptTokensDetails", "cacheTokensDetails", "candidatesTokensDetails", "toolUsePromptTokensDetails"].includes(key) &&
+      Array.isArray(value) && value.every(item => is_plain_object(item) && item.modality === "TEXT" &&
+        count(item.tokenCount) && Object.keys(item).length === 2);
+  });
+}
+
+const rejections = new WeakMap<Error, { input: XAIInput; evidence: Rejection }>();
+export function readBoundedGeminiRejection(error: unknown, input: XAIInput): Rejection | undefined {
+  const record = error instanceof Error ? rejections.get(error) : undefined;
+  return record?.input === input ? record?.evidence : undefined;
+}
+
 function extract_tool_calls(
   raw: any
 ): XAIToolCall[] {
@@ -364,7 +395,7 @@ function extract_tool_calls(
     const name = ensure_optional_string(function_call.name);
     const args = function_call.args ?? {};
     if (!name || !is_plain_object(args)) {
-      throw new Error("E_XAI_TOOL_CALL_INVALID");
+      throw new InvalidFunction(!name ? "function_name" : "function_arguments");
     }
 
     calls.push({
@@ -844,8 +875,11 @@ export class GeminiProvider
     const wireName = conversation ? geminiWireToolName : (name: string) => name;
     const tools =
       gemini_tools(normalized.tools, wireName);
-    const tool_config =
-      gemini_tool_config(normalized.tool_choice, wireName);
+    // A completed bound exchange without new declarations is a final turn.
+    // Derive NONE inside the shared wire builder, before count and dispatch.
+    const finalOnly = model === GEMINI_35_FLASH_LITE && conversation && conversation.length > 0 &&
+      input.messages?.at(-1)?._role === "tool" && !tools;
+    const tool_config = gemini_tool_config(finalOnly ? "none" : normalized.tool_choice, wireName);
 
     const generation_config =
       build_generation_config(
@@ -971,12 +1005,20 @@ export class GeminiProvider
       tool_calls = extract_tool_calls(body);
       if (conversation) tool_calls = tool_calls.map(call => {
         const internal = normalized.tools.find(tool => wireName(tool._name) === call._name);
-        if (!internal) throw new Error("E_XAI_TOOL_CALL_INVALID");
+        if (!internal) throw new InvalidFunction("function_undeclared");
         return { ...call, _name: internal._name };
       });
     }
     catch (error) {
-      throw legacyGeminiFailure(model, response, undefined, error, "invalid_response");
+      const failure = legacyGeminiFailure(model, response, undefined, error, "invalid_response");
+      if (conversation && model === GEMINI_35_FLASH_LITE && error instanceof InvalidFunction) {
+        const normalized = extract_usage(body);
+        const raw = body.usageMetadata;
+        const metering = normalized && body.modelVersion === model && body.candidates.length === 1 &&
+          boundedUsageFields(raw) ? { raw, normalized } : undefined;
+        rejections.set(failure, { input, evidence: { reason: error.reason, metering } });
+      }
+      throw failure;
     }
 
     if (!bounded && !generated_text && tool_calls.length === 0) {
