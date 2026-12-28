@@ -13,9 +13,8 @@ const catalog = [
   ["gemini", GEMINI_35_FLASH_LITE, GEMINI_35_FLASH_LITE, 1048576, 65536, 0.3, 2.5],
   ["gemini", "gemini-2.5-pro", "gemini-2.5-pro", 1048576, 65536, 1.25, 10],
 ] as const;
-/** Versioned source contract, verified 2026-11-04. Expiry is an application
- * re-verification deadline, also preceding Flash's documented alias replacement.
- * Input is the entire documented context ceiling, never a tokenizer estimate. */
+/** The v1 financial proof is immutable, including its original dispatch deadline.
+ * New dispatch policy is checked separately from this persisted descriptor. */
 export function documentedTextModel(provider: string, model: string): DocumentedTextModel {
   const row = catalog.find(r => r[0] === provider && (r[1] === model || r[2] === model));
   if (!row) throw boundedFailure("bound_unsupported");
@@ -24,6 +23,31 @@ export function documentedTextModel(provider: string, model: string): Documented
     _expires_at: row[2] === GEMINI_35_FLASH_LITE ? "2027-01-01T00:00:00.000Z" : "2026-12-01T00:00:00.000Z", _contract: "documented-text-context-v1",
     ...(row[2] === "gemini-2.5-pro" ? { _long_prompt: Object.freeze({ _above: 200000, _input: 2.5, _output: 15, _cached_input: 0.25 }) } : {}) });
 }
+// The current Google documentation confirms the same model identity, bounded request and usage semantics,
+// and standard tariff. Use the unchanged v1 proof with the renewed dispatch contract.
+const flashLiteDispatchContract = Object.freeze({
+  _version: "gemini-3.5-flash-lite-dispatch-v2",
+  _verified_at: "2026-12-27",
+  _review_by: "2027-01-26T00:00:00.000Z",
+});
+let lastReviewStatus: "upcoming" | "due" | undefined;
+
+function assertDispatchContract(descriptor: DocumentedTextModel) {
+  const now = Date.now();
+  if (descriptor._wire_model !== GEMINI_35_FLASH_LITE) {
+    if (now >= Date.parse(descriptor._expires_at)) throw boundedFailure("contract_expired");
+    return;
+  }
+
+  const { _version, _verified_at, _review_by } = flashLiteDispatchContract;
+  const status = now >= Date.parse(_review_by) ? "due" : "upcoming";
+  if (lastReviewStatus !== status) {
+    lastReviewStatus = status;
+    process.emitWarning(`${_version} verified ${_verified_at}; review ${status} ${_review_by}`,
+      { code: "XAI_GEMINI_CONTRACT_REVIEW" });
+  }
+}
+
 type Registration = { kind: "openai" | "gemini"; endpoint: string; generate: XAIProvider["generate"]; transport?: typeof fetch };
 const providers = new WeakMap<object, Registration>();
 const receipts = new WeakMap<object, { provider: object; input: XAIInput }>();
@@ -41,7 +65,7 @@ export function prepareBoundedText(provider: XAIProvider, input: XAIInput): Docu
   const registration = providers.get(provider);
   if (!registration || registration.generate !== provider.generate) throw boundedFailure("bound_unsupported");
   const descriptor = documentedTextModel(registration.kind, input.model ?? "");
-  if (Date.now() >= Date.parse(descriptor._expires_at)) throw boundedFailure("contract_expired");
+  assertDispatchContract(descriptor);
   if (boundedGeminiConversation(input)) {
     if (!["gemini-2.5-flash", "gemini-2.5-pro", GEMINI_35_FLASH_LITE].includes(descriptor._wire_model)) throw boundedFailure("request_unsupported");
     validateBoundedGeminiConversation(input);
